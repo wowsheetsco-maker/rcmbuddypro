@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Shield, Building2, Users, Layers, KeyRound, BarChart3,
   Plus, Trash2, Loader2, Copy, Check, AlertTriangle, RefreshCw,
+  CircleCheck, CircleX, Activity, LockKeyhole,
 } from "lucide-react";
 import AppLayout from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -152,6 +153,10 @@ export default function ControlPanelPage() {
 }
 
 function ControlPanelInner() {
+  const [activeTab, setActiveTab] = useState("overview");
+  const [createHospitalOpen, setCreateHospitalOpen] = useState(false);
+  const [hospitalsVersion, setHospitalsVersion] = useState(0);
+
   return (
     <AppLayout>
       <div className="max-w-7xl mx-auto p-4 md:p-6 space-y-6">
@@ -163,14 +168,25 @@ function ControlPanelInner() {
             <div>
               <h1 className="text-2xl font-semibold tracking-tight">Control Panel</h1>
               <p className="text-sm text-muted-foreground">
-                Manage hospitals, users, plans, API tokens & performance across all RCM platforms.
+                Hospital access, privacy checks, invitations, plans, and platform activity.
               </p>
             </div>
           </div>
         </header>
 
-        <Tabs defaultValue="hospitals" className="space-y-4">
-          <TabsList className="grid grid-cols-2 md:grid-cols-5 w-full">
+        <HospitalCreateDialog
+          open={createHospitalOpen}
+          onOpenChange={setCreateHospitalOpen}
+          onCreated={() => {
+            setHospitalsVersion((value) => value + 1);
+            setActiveTab("hospitals");
+          }}
+        />
+
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
+          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-4 lg:grid-cols-7">
+            <TabsTrigger value="overview"><Activity className="mr-1.5 h-4 w-4" />Overview</TabsTrigger>
+            <TabsTrigger value="isolation"><LockKeyhole className="mr-1.5 h-4 w-4" />Isolation</TabsTrigger>
             <TabsTrigger value="hospitals"><Building2 className="h-4 w-4 mr-1.5" />Hospitals</TabsTrigger>
             <TabsTrigger value="users"><Users className="h-4 w-4 mr-1.5" />Users</TabsTrigger>
             <TabsTrigger value="plans"><Layers className="h-4 w-4 mr-1.5" />App Access</TabsTrigger>
@@ -178,7 +194,20 @@ function ControlPanelInner() {
             <TabsTrigger value="performance"><BarChart3 className="h-4 w-4 mr-1.5" />Performance</TabsTrigger>
           </TabsList>
 
-          <TabsContent value="hospitals"><HospitalsTab /></TabsContent>
+          <TabsContent value="overview">
+            <PlatformOverviewTab
+              refreshKey={hospitalsVersion}
+              onInviteHospital={() => setCreateHospitalOpen(true)}
+              onRefresh={() => setHospitalsVersion((value) => value + 1)}
+            />
+          </TabsContent>
+          <TabsContent value="isolation"><IsolationHealthTab /></TabsContent>
+          <TabsContent value="hospitals">
+            <HospitalsTab
+              refreshKey={hospitalsVersion}
+              onInviteHospital={() => setCreateHospitalOpen(true)}
+            />
+          </TabsContent>
           <TabsContent value="users"><UsersTab /></TabsContent>
           <TabsContent value="plans"><AppAccessTab /></TabsContent>
           <TabsContent value="tokens"><TokensTab /></TabsContent>
@@ -189,9 +218,270 @@ function ControlPanelInner() {
   );
 }
 
+// ---------- Platform owner reports ----------
+
+type HospitalAccessRow = {
+  id: string;
+  name: string;
+  status: string;
+  plan: string;
+  created_at: string;
+  members: number;
+  owners: number;
+  admins: number;
+  users_with_capability_role: number;
+  branch_limited_members: number;
+  payer_limited_members: number;
+  branches: number;
+  claims: number;
+  pending_requests: number;
+  access_changes_30d: number;
+};
+
+type IsolationReport = {
+  generated_at: string;
+  tables_total: number;
+  tables_without_rls: string[];
+  tables_rls_without_policy: string[];
+  tables_without_org_scope: string[];
+  claims_without_org: number;
+  orgs_without_owner: string[];
+  users_in_multiple_orgs: number;
+  members_without_capability_role: number;
+  platform_owner_accounts: number;
+  pending_access_requests: number;
+};
+
+function reportNumber(value: unknown): number {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+}
+
+function reportNames(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
+}
+
+function PlatformOverviewTab({
+  refreshKey,
+  onInviteHospital,
+  onRefresh,
+}: {
+  refreshKey: number;
+  onInviteHospital: () => void;
+  onRefresh: () => void;
+}) {
+  const [rows, setRows] = useState<HospitalAccessRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      setError(null);
+      const { data, error: queryError } = await supabase.rpc("platform_access_overview");
+      if (cancelled) return;
+      if (queryError) {
+        setError(queryError.message);
+        setRows([]);
+      } else {
+        setRows((Array.isArray(data) ? data : []) as unknown as HospitalAccessRow[]);
+      }
+      setLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, [refreshKey]);
+
+  const hospitals = rows.length;
+  const pendingRequests = rows.reduce((total, row) => total + reportNumber(row.pending_requests), 0);
+  const members = rows.reduce((total, row) => total + reportNumber(row.members), 0);
+  const hospitalsWithoutOwner = rows.filter((row) => reportNumber(row.owners) === 0).length;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">Hospital access overview</h2>
+          <p className="text-sm text-muted-foreground">Membership, scope limits, claims, and access requests across every hospital.</p>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={onRefresh} aria-label="Refresh hospital overview">
+            <RefreshCw className="h-4 w-4" />
+          </Button>
+          <Button size="sm" onClick={onInviteHospital}>
+            <Plus className="mr-1.5 h-4 w-4" />Invite a hospital
+          </Button>
+        </div>
+      </div>
+
+      {error ? (
+        <Alert variant="destructive"><AlertTriangle className="h-4 w-4" /><AlertDescription>Could not load the owner report: {error}</AlertDescription></Alert>
+      ) : null}
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="Hospitals" value={loading ? "…" : hospitals.toLocaleString("en-IN")} />
+        <Stat label="Hospital members" value={loading ? "…" : members.toLocaleString("en-IN")} />
+        <Stat label="Pending access requests" value={loading ? "…" : pendingRequests.toLocaleString("en-IN")} />
+        <Stat label="Hospitals missing an owner" value={loading ? "…" : hospitalsWithoutOwner.toLocaleString("en-IN")} />
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>All hospitals</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground" role="status">
+              <Loader2 className="h-4 w-4 animate-spin" />Loading hospital access…
+            </div>
+          ) : rows.length === 0 && !error ? (
+            <div className="py-12 text-center text-sm text-muted-foreground">No hospitals have been created yet.</div>
+          ) : rows.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[820px] text-sm">
+                <thead className="text-left text-xs uppercase text-muted-foreground">
+                  <tr className="border-b">
+                    <th className="py-2 pr-3">Hospital</th>
+                    <th className="py-2 pr-3">Status / plan</th>
+                    <th className="py-2 pr-3">Team</th>
+                    <th className="py-2 pr-3">Scope</th>
+                    <th className="py-2 pr-3">Claims</th>
+                    <th className="py-2 pr-3">Open requests</th>
+                    <th className="py-2 pr-3">Access changes · 30d</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={row.id} className="border-b align-top">
+                      <td className="py-3 pr-3">
+                        <div className="font-medium">{row.name}</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">Added {row.created_at ? new Date(row.created_at).toLocaleDateString("en-IN") : "—"}</div>
+                      </td>
+                      <td className="py-3 pr-3">
+                        <Badge variant={row.status === "active" ? "default" : "outline"}>{row.status || "unknown"}</Badge>
+                        <div className="mt-1 text-xs capitalize text-muted-foreground">{row.plan || "No plan"}</div>
+                      </td>
+                      <td className="py-3 pr-3 tabular-nums">
+                        <div>{reportNumber(row.members)} total</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">{reportNumber(row.owners)} owners · {reportNumber(row.admins)} admins</div>
+                        <div className="text-xs text-muted-foreground">{reportNumber(row.users_with_capability_role)} role assignments</div>
+                      </td>
+                      <td className="py-3 pr-3 tabular-nums">
+                        <div>{reportNumber(row.branches)} branches</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">{reportNumber(row.branch_limited_members)} branch · {reportNumber(row.payer_limited_members)} payer-limited</div>
+                      </td>
+                      <td className="py-3 pr-3 tabular-nums">{reportNumber(row.claims).toLocaleString("en-IN")}</td>
+                      <td className="py-3 pr-3 tabular-nums">{reportNumber(row.pending_requests)}</td>
+                      <td className="py-3 pr-3 tabular-nums">{reportNumber(row.access_changes_30d)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function IsolationHealthTab() {
+  const [report, setReport] = useState<IsolationReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      setError(null);
+      const { data, error: queryError } = await supabase.rpc("platform_isolation_report");
+      if (cancelled) return;
+      if (queryError) {
+        setError(queryError.message);
+        setReport(null);
+      } else {
+        setReport(data as unknown as IsolationReport);
+      }
+      setLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, [refreshKey]);
+
+  const rlsGaps = reportNames(report?.tables_without_rls);
+  const policyGaps = reportNames(report?.tables_rls_without_policy);
+  const scopeGaps = reportNames(report?.tables_without_org_scope);
+  const ownerGaps = reportNames(report?.orgs_without_owner);
+  const findings = [
+    { label: "Tables without row protection", value: rlsGaps.length, detail: rlsGaps.join(", ") },
+    { label: "Protected tables without policies", value: policyGaps.length, detail: policyGaps.join(", ") },
+    { label: "Tables without hospital scope", value: scopeGaps.length, detail: scopeGaps.join(", ") },
+    { label: "Claims without a hospital", value: reportNumber(report?.claims_without_org), detail: "Claims with no hospital assigned" },
+    { label: "Hospitals without an owner", value: ownerGaps.length, detail: ownerGaps.join(", ") },
+    { label: "Members without a role", value: reportNumber(report?.members_without_capability_role), detail: "Hospital members missing capability-role assignment" },
+    { label: "Users in multiple hospitals", value: reportNumber(report?.users_in_multiple_orgs), detail: "People with membership in more than one hospital" },
+  ];
+  const totalIssues = findings.reduce((total, finding) => total + finding.value, 0);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">Hospital isolation health</h2>
+          <p className="text-sm text-muted-foreground">Checks hospital boundaries, access rules, and membership setup.</p>
+        </div>
+        <Button variant="outline" size="sm" onClick={() => setRefreshKey((value) => value + 1)} aria-label="Refresh isolation report">
+          <RefreshCw className="mr-1.5 h-4 w-4" />Run check
+        </Button>
+      </div>
+
+      {error ? <Alert variant="destructive"><AlertTriangle className="h-4 w-4" /><AlertDescription>Could not run the isolation check: {error}</AlertDescription></Alert> : null}
+      {loading ? (
+        <Card><CardContent className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground" role="status"><Loader2 className="h-4 w-4 animate-spin" />Checking hospital boundaries…</CardContent></Card>
+      ) : report ? (
+        <>
+          <Card>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 py-5">
+              <div className="flex items-center gap-3">
+                {totalIssues === 0 ? <CircleCheck className="h-8 w-8 text-success" /> : <CircleX className="h-8 w-8 text-destructive" />}
+                <div>
+                  <div className="font-semibold">{totalIssues === 0 ? "No reported isolation gaps" : `${totalIssues.toLocaleString("en-IN")} item${totalIssues === 1 ? "" : "s"} need review`}</div>
+                  <p className="text-sm text-muted-foreground">{reportNumber(report.tables_total)} public tables checked · {report.generated_at ? `Updated ${new Date(report.generated_at).toLocaleString("en-IN")}` : ""}</p>
+                </div>
+              </div>
+              <Badge variant={totalIssues === 0 ? "secondary" : "destructive"}>{totalIssues === 0 ? "Healthy" : "Review needed"}</Badge>
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {findings.map((finding) => (
+              <Card key={finding.label}>
+                <CardContent className="flex items-start justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="font-medium">{finding.label}</div>
+                    <div className="mt-1 break-words text-xs text-muted-foreground">{finding.detail || "None found"}</div>
+                  </div>
+                  <Badge variant={finding.value === 0 ? "secondary" : "destructive"} className="shrink-0 tabular-nums">{finding.value}</Badge>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+            <Stat label="Platform owner accounts" value={reportNumber(report.platform_owner_accounts).toLocaleString("en-IN")} />
+            <Stat label="Pending access requests" value={reportNumber(report.pending_access_requests).toLocaleString("en-IN")} />
+            <Stat label="Tables checked" value={reportNumber(report.tables_total).toLocaleString("en-IN")} />
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 // ---------- Shared loader ----------
 
-function useOrgs() {
+function useOrgs(refreshKey = 0) {
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState(0);
@@ -211,7 +501,7 @@ function useOrgs() {
       }
     })();
     return () => { cancelled = true; };
-  }, [version]);
+  }, [version, refreshKey]);
 
   return { orgs, loading, refresh: () => setVersion((v) => v + 1) };
 }
@@ -233,9 +523,15 @@ function usePlatformApps() {
 
 // ---------- Hospitals tab ----------
 
-function HospitalsTab() {
-  const { orgs, loading, refresh } = useOrgs();
-  const [open, setOpen] = useState(false);
+function HospitalCreateDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => void;
+}) {
   const [step, setStep] = useState<1 | 2>(1);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
@@ -273,13 +569,91 @@ function HospitalsTab() {
           ? `Hospital created. Invite email sent to ${ownerEmail}.`
           : "Hospital created (owner invite could not be sent — check email).",
       );
-      setOpen(false); reset(); refresh();
+      onOpenChange(false);
+      reset();
+      onCreated();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Create failed");
     } finally {
       setSaving(false);
     }
   };
+
+  const canAdvance = name.trim().length >= 2;
+
+  return (
+    <Dialog open={open} onOpenChange={(value) => { onOpenChange(value); if (!value) reset(); }}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Invite a hospital · Step {step} of 2</DialogTitle>
+          <DialogDescription>
+            {step === 1
+              ? "Enter the hospital details for its separate workspace."
+              : "The hospital owner will receive an invitation and become its first Hospital Admin."}
+          </DialogDescription>
+        </DialogHeader>
+
+        {step === 1 ? (
+          <div className="space-y-3">
+            <div>
+              <Label>Hospital name *</Label>
+              <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Apollo Bannerghatta" autoFocus />
+            </div>
+            <div>
+              <Label>Slug</Label>
+              <Input value={slug} onChange={(event) => setSlug(event.target.value)} placeholder="auto from name" />
+              <p className="mt-1 text-xs text-muted-foreground">Lowercase, hyphen-separated. Used in URLs and API access.</p>
+            </div>
+            <div>
+              <Label>Billing email</Label>
+              <Input type="email" value={billingEmail} onChange={(event) => setBillingEmail(event.target.value)} placeholder="billing@hospital.com" />
+            </div>
+            <div>
+              <Label>Plan</Label>
+              <Select value={plan} onValueChange={setPlan}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {PLAN_OPTIONS.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div>
+              <Label>Owner full name *</Label>
+              <Input value={ownerName} onChange={(event) => setOwnerName(event.target.value)} placeholder="Dr. Priya Mehta" autoFocus />
+            </div>
+            <div>
+              <Label>Owner email *</Label>
+              <Input type="email" value={ownerEmail} onChange={(event) => setOwnerEmail(event.target.value)} placeholder="owner@hospital.com" />
+              <p className="mt-1 text-xs text-muted-foreground">An invitation will be sent to this address.</p>
+            </div>
+            <Alert>
+              <AlertDescription className="text-xs">The owner will be linked to this hospital as its Hospital Admin and organization owner.</AlertDescription>
+            </Alert>
+          </div>
+        )}
+
+        <DialogFooter>
+          {step === 2 ? <Button variant="ghost" onClick={() => setStep(1)} disabled={saving}>Back</Button> : null}
+          <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={saving}>Cancel</Button>
+          {step === 1 ? (
+            <Button onClick={() => setStep(2)} disabled={!canAdvance}>Next</Button>
+          ) : (
+            <Button onClick={handleCreate} disabled={saving || !ownerName.trim() || !ownerEmail.trim()}>
+              {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Plus className="mr-1 h-4 w-4" />}
+              Create & invite owner
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function HospitalsTab({ refreshKey, onInviteHospital }: { refreshKey: number; onInviteHospital: () => void }) {
+  const { orgs, loading, refresh } = useOrgs(refreshKey);
 
   const handleDelete = async (id: string, name: string) => {
     if (!confirm(`Delete hospital "${name}"? This will not cascade-delete user data.`)) return;
@@ -289,18 +663,16 @@ function HospitalsTab() {
     refresh();
   };
 
-  const canAdvance = name.trim().length >= 2;
-
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
         <div>
-          <CardTitle>Hospitals (Branches)</CardTitle>
-          <p className="text-sm text-muted-foreground mt-1">{orgs.length} hospital branch{orgs.length === 1 ? "" : "es"}</p>
+          <CardTitle>Hospitals</CardTitle>
+          <p className="text-sm text-muted-foreground mt-1">{orgs.length} hospital{orgs.length === 1 ? "" : "s"}</p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={refresh}><RefreshCw className="h-4 w-4" /></Button>
-          <Button size="sm" onClick={() => { reset(); setOpen(true); }}><Plus className="h-4 w-4 mr-1" />Create Hospital</Button>
+          <Button size="sm" onClick={onInviteHospital}><Plus className="h-4 w-4 mr-1" />Invite hospital</Button>
         </div>
       </CardHeader>
       <CardContent>
@@ -346,76 +718,6 @@ function HospitalsTab() {
         )}
       </CardContent>
 
-      <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) reset(); }}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Create Hospital · Step {step} of 2</DialogTitle>
-            <DialogDescription>
-              {step === 1
-                ? "Hospital details — these become the tenant for all claims, users, and reports."
-                : "Owner contact — they will receive a sign-in email and become the first Hospital Admin."}
-            </DialogDescription>
-          </DialogHeader>
-
-          {step === 1 ? (
-            <div className="space-y-3">
-              <div>
-                <Label>Hospital name *</Label>
-                <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Apollo Bannerghatta" autoFocus />
-              </div>
-              <div>
-                <Label>Slug</Label>
-                <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="auto from name" />
-                <p className="text-xs text-muted-foreground mt-1">Lowercase, hyphen-separated. Used in URLs & API.</p>
-              </div>
-              <div>
-                <Label>Billing email</Label>
-                <Input value={billingEmail} onChange={(e) => setBillingEmail(e.target.value)} placeholder="billing@hospital.com" />
-              </div>
-              <div>
-                <Label>Plan</Label>
-                <Select value={plan} onValueChange={setPlan}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {PLAN_OPTIONS.map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div>
-                <Label>Owner full name *</Label>
-                <Input value={ownerName} onChange={(e) => setOwnerName(e.target.value)} placeholder="Dr. Priya Mehta" autoFocus />
-              </div>
-              <div>
-                <Label>Owner email *</Label>
-                <Input type="email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} placeholder="priya@hospital.com" />
-                <p className="text-xs text-muted-foreground mt-1">A magic-link invite email will be sent here. They'll join as <span className="font-medium">Hospital Admin / Owner</span>.</p>
-              </div>
-              <Alert>
-                <AlertDescription className="text-xs">
-                  We'll create the organization, seed the launch checklist, and link the owner. You can invite more users from <code>/settings/users</code> inside the hospital workspace.
-                </AlertDescription>
-              </Alert>
-            </div>
-          )}
-
-          <DialogFooter>
-            {step === 2 && (
-              <Button variant="ghost" onClick={() => setStep(1)} disabled={saving}>Back</Button>
-            )}
-            <Button variant="ghost" onClick={() => setOpen(false)} disabled={saving}>Cancel</Button>
-            {step === 1 ? (
-              <Button onClick={() => setStep(2)} disabled={!canAdvance}>Next</Button>
-            ) : (
-              <Button onClick={handleCreate} disabled={saving || !ownerName.trim() || !ownerEmail.trim()}>
-                {saving && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Create & Invite Owner
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </Card>
   );
 }
